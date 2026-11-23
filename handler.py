@@ -18,7 +18,11 @@ REVISION = "92196c8e11f7b6cf2b7493e037d8c5345c559216"
 SIZES = {(640, 640), (768, 768), (1024, 1024), (1024, 768), (768, 1024)}
 Image.MAX_IMAGE_PIXELS = 20_000_000
 PRECISION = os.environ.get("FLUX9B_PRECISION", "nf4").strip().lower()
-WORKER_VERSION = "klein9-lora-v4-multi"
+WORKER_VERSION = "klein9-lora-v5-outpaint"
+UNCROP_REPO = "yakoyako/uncrop-flux2-klein-9b"
+UNCROP_FILE = "uncrop_F2K9B.safetensors"
+UNCROP_TRIGGER = "Remove the white parts, use the image for context."
+UNCROP_DEFAULT_STRENGTH = 1.0
 phase = "registered"
 load_error = None
 
@@ -164,7 +168,8 @@ lock = threading.Lock()
 
 
 def parse_request(p):
-    if p.get("mode") != "flux2_klein9_i2i":
+    mode = p.get("mode")
+    if mode not in ("flux2_klein9_i2i", "flux2_klein9_outpaint"):
         raise ValueError("FLUX.2 klein 9B用アプリから送信してください。")
 
     encoded = p.get("image_base64")
@@ -229,9 +234,75 @@ def parse_request(p):
     if len(set(identities)) != len(identities):
         raise ValueError("同じLoRAを2つの欄に指定できません。")
     lora = result
+    outpaint = None
 
-    image = ImageOps.pad(image, (width, height), method=Image.Resampling.LANCZOS, color="black")
-    return image, prompt, width, height, seed, lora
+    if mode == "flux2_klein9_outpaint":
+        direction = p.get("outpaint_direction", "down")
+        if direction not in ("down", "sides", "all"):
+            raise ValueError("拡張方向は down / sides / all のいずれかを指定してください。")
+
+        # Uncrop LoRAを自動で1枠使う。ユーザーが既に指定済みならそちらを優先する。
+        uncrop = next(
+            (item for item in lora if item["repo"] == UNCROP_REPO and item["filename"] == UNCROP_FILE),
+            None,
+        )
+        if uncrop is None:
+            if len(lora) >= 2:
+                raise ValueError("アウトペイント時はUncrop LoRAを1枠使うため、追加LoRAは1つまでです。")
+            raw_uncrop = p.get("uncrop_strength", UNCROP_DEFAULT_STRENGTH)
+            if isinstance(raw_uncrop, bool):
+                raise ValueError("Uncropの強さは数値で指定してください。")
+            try:
+                uncrop_strength = float(raw_uncrop)
+            except (TypeError, ValueError):
+                raise ValueError("Uncropの強さは数値で指定してください。") from None
+            if not math.isfinite(uncrop_strength) or not 0.05 <= uncrop_strength <= 1.5:
+                raise ValueError("Uncropの強さは0.05〜1.5の範囲で指定してください。")
+            lora = lora + [{"repo": UNCROP_REPO, "filename": UNCROP_FILE, "scale": uncrop_strength}]
+        else:
+            uncrop_strength = uncrop["scale"]
+
+        # トリガーを先頭に自動挿入する。
+        if "remove the white parts" not in prompt.lower():
+            prompt = UNCROP_TRIGGER + " " + prompt
+
+        # 元画像を配置し、残りを白で埋める。I2Iの黒埋めは使わない。
+        # down: 幅に合わせて上端に置き、下を白くする。
+        # sides: 高さに合わせて中央に置き、左右を白くする。
+        # all: 収まるサイズで中央に置き、周りを白くする。
+        if direction == "down":
+            scale = width / image.width
+            scaled_w, scaled_h = width, int(round(image.height * scale))
+            x, y = 0, 0
+        elif direction == "sides":
+            scale = height / image.height
+            scaled_w, scaled_h = int(round(image.width * scale)), height
+            x, y = (width - scaled_w) // 2, 0
+        else:
+            scale = min(width / image.width, height / image.height)
+            scaled_w = int(round(image.width * scale))
+            scaled_h = int(round(image.height * scale))
+            x, y = (width - scaled_w) // 2, (height - scaled_h) // 2
+        white_w = width - scaled_w
+        white_h = height - scaled_h
+        if white_w < 64 and white_h < 64:
+            raise ValueError("拡張する余白が足りません。出力サイズを大きくするか、余白の量を増やしてください。")
+        resized = image.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", (width, height), "white")
+        canvas.paste(resized, (x, y))
+        image = canvas
+        outpaint = {
+            "direction": direction,
+            "source_width": scaled_w,
+            "source_height": scaled_h,
+            "white_width": white_w,
+            "white_height": white_h,
+            "uncrop_strength": uncrop_strength,
+        }
+    else:
+        image = ImageOps.pad(image, (width, height), method=Image.Resampling.LANCZOS, color="black")
+
+    return image, prompt, width, height, seed, lora, mode, outpaint
 
 
 def unload_current_lora():
@@ -297,7 +368,7 @@ def handler(job):
             return diagnose()
 
     try:
-        image, prompt, width, height, seed, lora = parse_request(p)
+        image, prompt, width, height, seed, lora, mode, outpaint = parse_request(p)
     except Exception as error:
         return failure(error, "input_validation")
 
@@ -337,7 +408,8 @@ def handler(job):
             return {
                 "image_base64": base64.b64encode(buffer.getvalue()).decode("ascii"),
                 "mime_type": "image/png",
-                "mode": "flux2_klein9_i2i",
+                "mode": mode,
+                "outpaint": outpaint,
                 "model": MODEL,
                 "width": result.width,
                 "height": result.height,
@@ -354,5 +426,5 @@ def handler(job):
             return failure(error, phase)
 
 
-print("FRAME klein9-lora-v4-multi: handler registered; model loads on generation request", flush=True)
+print("FRAME klein9-lora-v5-outpaint: handler registered; model loads on generation request", flush=True)
 runpod.serverless.start({"handler": handler})
