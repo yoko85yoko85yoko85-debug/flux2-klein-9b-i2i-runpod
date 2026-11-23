@@ -18,7 +18,7 @@ REVISION = "92196c8e11f7b6cf2b7493e037d8c5345c559216"
 SIZES = {(640, 640), (768, 768), (1024, 1024), (1024, 768), (768, 1024)}
 Image.MAX_IMAGE_PIXELS = 20_000_000
 PRECISION = os.environ.get("FLUX9B_PRECISION", "nf4").strip().lower()
-WORKER_VERSION = "klein9-lora-v5-outpaint"
+WORKER_VERSION = "klein9-lora-v6-uncrop-toggle"
 UNCROP_REPO = "yakoyako/uncrop-flux2-klein-9b"
 UNCROP_FILE = "uncrop_F2K9B.safetensors"
 UNCROP_TRIGGER = "Remove the white parts, use the image for context."
@@ -241,30 +241,41 @@ def parse_request(p):
         if direction not in ("down", "sides", "all"):
             raise ValueError("拡張方向は down / sides / all のいずれかを指定してください。")
 
-        # Uncrop LoRAを自動で1枠使う。ユーザーが既に指定済みならそちらを優先する。
-        uncrop = next(
-            (item for item in lora if item["repo"] == UNCROP_REPO and item["filename"] == UNCROP_FILE),
-            None,
-        )
-        if uncrop is None:
-            if len(lora) >= 2:
-                raise ValueError("アウトペイント時はUncrop LoRAを1枠使うため、追加LoRAは1つまでです。")
-            raw_uncrop = p.get("uncrop_strength", UNCROP_DEFAULT_STRENGTH)
-            if isinstance(raw_uncrop, bool):
-                raise ValueError("Uncropの強さは数値で指定してください。")
-            try:
-                uncrop_strength = float(raw_uncrop)
-            except (TypeError, ValueError):
-                raise ValueError("Uncropの強さは数値で指定してください。") from None
-            if not math.isfinite(uncrop_strength) or not 0.05 <= uncrop_strength <= 1.5:
-                raise ValueError("Uncropの強さは0.05〜1.5の範囲で指定してください。")
-            lora = lora + [{"repo": UNCROP_REPO, "filename": UNCROP_FILE, "scale": uncrop_strength}]
-        else:
-            uncrop_strength = uncrop["scale"]
+        # Uncrop LoRAのON/OFF。未指定なら従来通りON（後方互換）。
+        raw_enabled = p.get("uncrop_enabled", True)
+        if not isinstance(raw_enabled, bool):
+            raise ValueError("Uncrop LoRAのON/OFF（uncrop_enabled）は true / false で指定してください。")
+        uncrop_enabled = raw_enabled
 
-        # トリガーを先頭に自動挿入する。
-        if "remove the white parts" not in prompt.lower():
-            prompt = UNCROP_TRIGGER + " " + prompt
+        if uncrop_enabled:
+            # Uncrop LoRAを自動で1枠使う。ユーザーが既に指定済みならそちらを優先する。
+            uncrop = next(
+                (item for item in lora if item["repo"] == UNCROP_REPO and item["filename"] == UNCROP_FILE),
+                None,
+            )
+            if uncrop is None:
+                if len(lora) >= 2:
+                    raise ValueError("アウトペイント時はUncrop LoRAを1枠使うため、追加LoRAは1つまでです。")
+                raw_uncrop = p.get("uncrop_strength", UNCROP_DEFAULT_STRENGTH)
+                if isinstance(raw_uncrop, bool):
+                    raise ValueError("Uncropの強さは数値で指定してください。")
+                try:
+                    uncrop_strength = float(raw_uncrop)
+                except (TypeError, ValueError):
+                    raise ValueError("Uncropの強さは数値で指定してください。") from None
+                if not math.isfinite(uncrop_strength) or not 0.05 <= uncrop_strength <= 1.5:
+                    raise ValueError("Uncropの強さは0.05〜1.5の範囲で指定してください。")
+                lora = lora + [{"repo": UNCROP_REPO, "filename": UNCROP_FILE, "scale": uncrop_strength}]
+            else:
+                uncrop_strength = uncrop["scale"]
+
+            # トリガーを先頭に自動挿入する。
+            if "remove the white parts" not in prompt.lower():
+                prompt = UNCROP_TRIGGER + " " + prompt
+        else:
+            # OFF: Uncrop LoRAもトリガーも付けない。白余白のキャンバスだけを使う。
+            # ユーザーLoRAは通常通り最大2つまで使える。
+            uncrop_strength = None
 
         # 元画像を配置し、残りを白で埋める。I2Iの黒埋めは使わない。
         # down: 幅に合わせて上端に置き、下を白くする。
@@ -297,6 +308,7 @@ def parse_request(p):
             "source_height": scaled_h,
             "white_width": white_w,
             "white_height": white_h,
+            "uncrop_enabled": uncrop_enabled,
             "uncrop_strength": uncrop_strength,
         }
     else:
@@ -426,5 +438,5 @@ def handler(job):
             return failure(error, phase)
 
 
-print("FRAME klein9-lora-v5-outpaint: handler registered; model loads on generation request", flush=True)
+print("FRAME klein9-lora-v6-uncrop-toggle: handler registered; model loads on generation request", flush=True)
 runpod.serverless.start({"handler": handler})
